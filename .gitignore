@@ -1,3 +1,4 @@
-/audio/
+/audio/*
+/!audio/.keep
 /shorts/
 /transcripts/

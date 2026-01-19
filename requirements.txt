@@ -1,0 +1,7 @@
+openai-whisper
+sentence-transformers==2.2.2
+transformers==4.35.2
+numpy<2
+scikit-learn<1.5
+pillow>=10.0.0
+huggingface_hub==0.19.4

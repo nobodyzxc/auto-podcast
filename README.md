@@ -8,6 +8,53 @@ This repo currently focuses on local transcription with Whisper. The next step i
 
 Below is the proposed approach, organized into two tracks: semantic/topic extraction and fine-cut cleanup.
 
+## Quick Start
+
+1) Create environment (pick one):
+
+```
+bash env-setup-gpu.sh
+```
+
+```
+bash env-setup-cpu.sh
+```
+
+Optional: install Python deps for embeddings/extra tools:
+
+```
+pip install -r requirements.txt
+```
+
+2) Transcribe demo audio to JSON (smaller model for faster start):
+
+```
+python3 scripts/transcribe_whisper.py audio/demo-input.m4a --model small --language zh
+```
+
+3) Extract shorts candidates:
+
+```
+python3 scripts/shorts_pipeline.py transcripts/demo-input.json --output transcripts/demo-input_shorts.json
+```
+
+4) Render shorts audio files:
+
+```
+python3 scripts/render_shorts.py transcripts/demo-input_shorts.json audio/demo-input.m4a --out-dir shorts
+```
+
+5) Render subtitle video (black background + burned subtitles):
+
+```
+python3 scripts/render_shorts.py transcripts/demo-input_shorts.json audio/demo-input.m4a \
+  --out-dir shorts \
+  --burn-subs \
+  --transcript transcripts/demo-input.json \
+  --audio-black-video \
+  --black-size 1280x720
+```
+
 ## Goal
 - Input: long-form audio/video
 - Output: 60s highlight clips with clean pacing and minimal filler/profanity
