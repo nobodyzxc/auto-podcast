@@ -205,9 +205,18 @@ python3 scripts/shorts_qa.py transcripts/audio3109620161_shorts.json transcripts
   --qa-media audio/audio3109620161.m4a
 ```
 
+Quick demo with the new TUI (runs the full select→QA→render pipeline):
+
+```
+bash scripts/demo-qa-tui.sh
+```
+
 Interactive QA notes:
-- Shows head/tail chunks for each candidate and prompts to adjust.
-- Controls: `b` back-extend, `e` forward-extend, `t` trim last chunk, `s` skip, `n` accept and next.
+- Default mode launches a curses-based TUI (falls back to the legacy prompt if the terminal does not support it). Force modes via `--qa-ui auto|cli|tui`.
+- Shows sentence-level lines with timestamps (think `transcripts/audio3109620161_first60s.txt`), highlights which lines belong to the candidate, and lets you scroll with `j/k` or PageUp/PageDown.
+- Cursor (`>`) marks the currently highlighted line, `*` marks lines already in the candidate, and `->` follows the last line you played.
+- Controls: `Ctrl+S`/`n` accept, `s` skip, `j/k` scroll, `PgUp/PgDn` page scroll, `space` play/stop the selected line (同一行再按一次即暫停), `Tab`/`Enter`/`x`/`*` toggle inclusion of the hovered line (clip 至少需保留一句), `c` 清空並只保留當前這一句（方便跳剪模式），`b` back-extend, `e` forward-extend, `t` trim tail, `p` play full clip, `h` play head line, `a` play tail line.
+- Multi-select (non-contiguous `*`) now feeds into rendering：輸出音檔/影片會依 `selected_ranges` 真正跳剪。
 
 Usage:
 
@@ -225,6 +234,7 @@ Options:
 - `--qa-context-chars N`: Number of chars to show in the prompt (default: `100`)
 - `--qa-media PATH`: Media path for QA audio playback (mpv preferred, ffplay fallback)
 - `--qa-auto-play`: Auto-play each candidate during QA
+- `--qa-ui MODE`: `auto` (default) picks TUI when available, `cli` keeps the legacy prompt, `tui` enforces the curses UI
 - `--use-embeddings`: Enable embedding-based clustering for topic diversity
 - `--embed-model MODEL`: Embedding model name (default: `intfloat/multilingual-e5-small`)
 - `--cluster-k K`: Force number of clusters (default: auto)

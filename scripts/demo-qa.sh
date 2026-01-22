@@ -7,7 +7,7 @@ media="${2:-audio/audio3109620161.m4a}"
 bash scripts/shorts_run.sh "$transcript" "$media" \
   --out-dir shorts \
   --short-seconds 60 \
-  --top-n 3 \
+  --top-n 2 \
   --interactive-qa \
   --qa-context-chars 120 \
   --qa-media "$media"

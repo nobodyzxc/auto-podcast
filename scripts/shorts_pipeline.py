@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import math
 import re
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -231,6 +232,7 @@ def build_windows(chunks, target_seconds: float) -> list[dict]:
         duration = end - start
         if duration < target_seconds * 0.5 and i < n - 1:
             continue
+        selected_indices = list(range(i, j))
         windows.append(
             {
                 "start": start,
@@ -239,6 +241,8 @@ def build_windows(chunks, target_seconds: float) -> list[dict]:
                 "text": text,
                 "chunk_start": i,
                 "chunk_end": j - 1,
+                "selected_chunks": selected_indices,
+                "selected_ranges": _ranges_from_indices(selected_indices, chunks),
             }
         )
     return windows
@@ -283,39 +287,35 @@ def ensure_complete_windows(windows, chunks, target_seconds: float, mode: str) -
     max_extra = target_seconds * (0.25 if mode == "soft" else 0.5)
     updated = []
     for w in windows:
-        i = w["chunk_start"]
-        j = w["chunk_end"]
-        start = w["start"]
-        end = w["end"]
-        text = w["text"]
+        selected = _get_selected_indices(w, chunks)
+        if not selected:
+            continue
+        start_idx = selected[0]
+        end_idx = selected[-1]
+        start = float(chunks[start_idx]["start"])
+        end = float(chunks[end_idx]["end"])
+        start_text = chunks[start_idx]["text"].strip()
+        end_text = chunks[end_idx]["text"].strip()
 
-        start_text = chunks[i]["text"].strip()
-        end_text = chunks[j]["text"].strip()
-
-        if i > 0 and starts_with_connective(start_text):
-            new_start = chunks[i - 1]["start"]
+        if start_idx > 0 and starts_with_connective(start_text):
+            new_start = float(chunks[start_idx - 1]["start"])
             if (end - new_start) <= target_seconds + max_extra:
+                selected.insert(0, start_idx - 1)
+                start_idx = selected[0]
                 start = new_start
-                text = chunks[i - 1]["text"] + text
-                i -= 1
+                start_text = chunks[start_idx]["text"].strip()
 
-        if j < len(chunks) - 1 and (ends_with_connective(end_text) or not ends_with_punct(end_text)):
-            new_end = chunks[j + 1]["end"]
+        if end_idx < len(chunks) - 1 and (ends_with_connective(end_text) or not ends_with_punct(end_text)):
+            new_end = float(chunks[end_idx + 1]["end"])
             if (new_end - start) <= target_seconds + max_extra:
+                selected.append(end_idx + 1)
+                end_idx = selected[-1]
                 end = new_end
-                text = text + chunks[j + 1]["text"]
-                j += 1
+                end_text = chunks[end_idx]["text"].strip()
 
-        updated.append(
-            {
-                "start": start,
-                "end": end,
-                "duration": end - start,
-                "text": text,
-                "chunk_start": i,
-                "chunk_end": j,
-            }
-        )
+        new_window = {"selected_chunks": selected}
+        _rebuild_window_from_chunks(new_window, chunks)
+        updated.append(new_window)
     return updated
 
 
@@ -410,37 +410,148 @@ def detect_player() -> str | None:
     return None
 
 
-def play_audio(player: str, media_path: str, start: float, end: float) -> None:
+def play_audio(player: str, media_path: str, start: float, end: float, block: bool = True):
+    cmd: list[str] | None = None
+    duration = max(0.0, end - start)
     if player == "mpv":
-        subprocess.run(
-            [
-                "mpv",
-                "--no-video",
-                "--quiet",
-                f"--start={start:.3f}",
-                f"--end={end:.3f}",
-                media_path,
-            ],
-            check=False,
-        )
+        cmd = [
+            "mpv",
+            "--no-video",
+            "--quiet",
+            "--input-terminal=no",
+            "--force-window=no",
+            "--idle=no",
+            f"--start={start:.3f}",
+            f"--end={end:.3f}",
+            media_path,
+        ]
+    elif player == "ffplay":
+        cmd = [
+            "ffplay",
+            "-autoexit",
+            "-nodisp",
+            "-loglevel",
+            "quiet",
+            "-nostdin",
+            "-ss",
+            f"{start:.3f}",
+            "-t",
+            f"{duration:.3f}",
+            media_path,
+        ]
+    if not cmd:
+        return None
+    if block:
+        subprocess.run(cmd, check=False)
+        return None
+    return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def format_ts(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds - h * 3600 - m * 60
+    return f"{h:02d}:{m:02d}:{s:06.3f}"
+
+
+def _rebuild_window_from_chunks(window: dict, chunks) -> None:
+    indices = _get_selected_indices(window, chunks)
+    if not indices:
         return
-    if player == "ffplay":
-        duration = max(0.0, end - start)
-        subprocess.run(
-            [
-                "ffplay",
-                "-autoexit",
-                "-nodisp",
-                "-loglevel",
-                "quiet",
-                "-ss",
-                f"{start:.3f}",
-                "-t",
-                f"{duration:.3f}",
-                media_path,
-            ],
-            check=False,
-        )
+    ranges = _ranges_from_indices(indices, chunks)
+    window["selected_ranges"] = ranges
+    window["chunk_start"] = indices[0]
+    window["chunk_end"] = indices[-1]
+    window["text"] = "".join(chunks[idx].get("text") or "" for idx in indices)
+    if ranges:
+        window["start"] = ranges[0]["start"]
+        window["end"] = ranges[-1]["end"]
+        window["duration"] = sum(max(0.0, r["end"] - r["start"]) for r in ranges)
+    else:
+        start_chunk = chunks[indices[0]]
+        end_chunk = chunks[indices[-1]]
+        window["start"] = float(start_chunk.get("start", 0.0))
+        window["end"] = float(end_chunk.get("end", start_chunk.get("end", 0.0)))
+        window["duration"] = float(window["end"]) - float(window["start"])
+
+
+def _get_selected_indices(window: dict, chunks) -> list[int]:
+    n = len(chunks)
+    raw = window.get("selected_chunks")
+    if raw:
+        norm: set[int] = set()
+        for item in raw:
+            try:
+                norm.add(int(item))
+            except Exception:
+                continue
+        indices = sorted(i for i in norm if 0 <= i < n)
+    else:
+        start_idx = int(window.get("chunk_start", 0))
+        end_idx = int(window.get("chunk_end", start_idx))
+        start_idx = max(0, min(start_idx, max(0, n - 1)))
+        end_idx = max(start_idx, min(end_idx, max(0, n - 1)))
+        indices = list(range(start_idx, min(n, end_idx + 1)))
+    if not indices and n:
+        fallback = max(0, min(int(window.get("chunk_start", 0)), n - 1))
+        indices = [fallback]
+    window["selected_chunks"] = indices
+    return indices
+
+
+def _ranges_from_indices(indices: list[int], chunks) -> list[dict]:
+    ranges: list[dict] = []
+    if not indices:
+        return ranges
+    prev_idx = indices[0]
+    cur_start = float(chunks[prev_idx].get("start", 0.0))
+    cur_end = float(chunks[prev_idx].get("end", cur_start))
+    for idx in indices[1:]:
+        chunk = chunks[idx]
+        start = float(chunk.get("start", 0.0))
+        end = float(chunk.get("end", start))
+        if idx == prev_idx + 1:
+            cur_end = end
+        else:
+            ranges.append({"start": cur_start, "end": cur_end})
+            cur_start = start
+            cur_end = end
+        prev_idx = idx
+    ranges.append({"start": cur_start, "end": cur_end})
+    return ranges
+
+
+def trim_window_tail(window: dict, chunks) -> bool:
+    selected = _get_selected_indices(window, chunks)
+    if len(selected) <= 1:
+        return False
+    selected.pop()
+    window["selected_chunks"] = selected
+    _rebuild_window_from_chunks(window, chunks)
+    return True
+
+
+def extend_window_back(window: dict, chunks) -> bool:
+    selected = _get_selected_indices(window, chunks)
+    start_idx = selected[0]
+    if start_idx <= 0:
+        return False
+    selected.insert(0, start_idx - 1)
+    window["selected_chunks"] = selected
+    _rebuild_window_from_chunks(window, chunks)
+    return True
+
+
+def extend_window_forward(window: dict, chunks) -> bool:
+    selected = _get_selected_indices(window, chunks)
+    last_idx = selected[-1]
+    if last_idx >= len(chunks) - 1:
+        return False
+    selected.append(last_idx + 1)
+    window["selected_chunks"] = selected
+    _rebuild_window_from_chunks(window, chunks)
+    return True
 
 
 def interactive_adjust(
@@ -450,14 +561,57 @@ def interactive_adjust(
     context_chars: int,
     media_path: str | None,
     auto_play: bool,
+    ui_mode: str = "auto",
 ) -> list[dict]:
+    player = detect_player() if media_path else None
+    mode = (ui_mode or "auto").lower()
+    if mode not in {"auto", "cli", "tui"}:
+        mode = "auto"
+    if mode == "auto":
+        mode = "tui" if _tui_available() else "cli"
+    force_tui = mode == "tui"
+    if mode in {"auto", "tui"}:
+        updated = interactive_adjust_tui(
+            selected,
+            chunks,
+            target_seconds,
+            context_chars,
+            media_path,
+            auto_play,
+            player,
+            force=force_tui,
+        )
+        if updated is not None:
+            return updated
+        if force_tui:
+            raise SystemExit(
+                "--qa-ui tui 需要互動式終端（TTY）與 curses，請直接在本機終端執行或改用 --qa-ui cli。"
+            )
+        print("TUI unavailable, falling back to CLI.")
+    return interactive_adjust_cli(
+        selected,
+        chunks,
+        target_seconds,
+        context_chars,
+        media_path,
+        auto_play,
+        player,
+    )
+
+
+def interactive_adjust_cli(
+    selected,
+    chunks,
+    target_seconds: float,
+    context_chars: int,
+    media_path: str | None,
+    auto_play: bool,
+    player: str | None,
+) -> list[dict]:
+    del context_chars  # Unused in CLI mode.
     max_extra = target_seconds * 0.5
     updated = []
-    player = detect_player() if media_path else None
     for w in selected:
-        start = float(w["start"])
-        end = float(w["end"])
-        text = (w.get("text") or "").strip()
         print("")
         while True:
             start = float(w["start"])
@@ -468,10 +622,9 @@ def interactive_adjust(
             if duration > target_seconds + max_extra:
                 warn = f" (over target by {duration - target_seconds:.1f}s)"
             print(f"[{start:.2f} -> {end:.2f}] len={duration:.1f}s{warn}")
-            i = int(w.get("chunk_start", 0))
-            j = int(w.get("chunk_end", 0))
-            head_chunks = [chunks[i]]
-            tail_chunks = [chunks[j]]
+            selected_idxs = _get_selected_indices(w, chunks)
+            head_chunks = [chunks[selected_idxs[0]]] if selected_idxs else []
+            tail_chunks = [chunks[selected_idxs[-1]]] if selected_idxs else []
             print("HEAD:")
             for c in head_chunks:
                 head_text = c["text"].strip()
@@ -503,41 +656,441 @@ def interactive_adjust(
             if ans == "s":
                 break
             if ans == "t":
-                j = int(w.get("chunk_end", 0))
-                i = int(w.get("chunk_start", 0))
-                if j > i:
-                    new_end = float(chunks[j - 1]["end"])
-                    w["end"] = new_end
-                    w["duration"] = new_end - start
-                    w["text"] = w["text"][: max(0, len(w["text"]) - len(chunks[j]["text"]))]
-                    w["chunk_end"] = j - 1
-                else:
+                if not trim_window_tail(w, chunks):
                     print("Cannot trim further.")
                 continue
             if ans == "b":
-                i = int(w.get("chunk_start", 0))
-                if i > 0:
-                    new_start = float(chunks[i - 1]["start"])
-                    w["start"] = new_start
-                    w["duration"] = end - new_start
-                    w["text"] = chunks[i - 1]["text"] + text
-                    w["chunk_start"] = i - 1
-                else:
+                if not extend_window_back(w, chunks):
                     print("No previous chunk to extend.")
                 continue
             if ans == "e":
-                j = int(w.get("chunk_end", 0))
-                if j < len(chunks) - 1:
-                    new_end = float(chunks[j + 1]["end"])
-                    w["end"] = new_end
-                    w["duration"] = new_end - start
-                    w["text"] = text + chunks[j + 1]["text"]
-                    w["chunk_end"] = j + 1
-                else:
+                if not extend_window_forward(w, chunks):
                     print("No next chunk to extend.")
                 continue
             print("Unknown option.")
     return updated
+
+
+def _tui_available() -> bool:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return False
+    try:
+        import curses  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def interactive_adjust_tui(
+    selected,
+    chunks,
+    target_seconds: float,
+    context_chars: int,
+    media_path: str | None,
+    auto_play: bool,
+    player: str | None,
+    force: bool = False,
+) -> list[dict] | None:
+    if not _tui_available():
+        if force:
+            print("TUI 需要互動式終端與 curses，偵測失敗。", file=sys.stderr)
+        return None
+    try:
+        import curses
+    except Exception as exc:
+        print(f"TUI error: {exc}", file=sys.stderr)
+        return None
+
+    controller = _QAController(
+        selected,
+        chunks,
+        target_seconds,
+        context_chars,
+        media_path,
+        auto_play,
+        player,
+        curses,
+    )
+
+    def runner(stdscr):
+        return controller.run(stdscr)
+
+    try:
+        return curses.wrapper(runner)
+    except Exception as exc:
+        print(f"TUI error: {exc}", file=sys.stderr)
+        return None
+
+
+class _QAController:
+    def __init__(
+        self,
+        selected,
+        chunks,
+        target_seconds: float,
+        context_chars: int,
+        media_path: str | None,
+        auto_play: bool,
+        player: str | None,
+        curses_mod,
+    ) -> None:
+        self.selected = selected
+        self.chunks = chunks
+        self.target_seconds = target_seconds
+        self.context_chars = context_chars
+        self.media_path = media_path
+        self.player = player
+        self.curses = curses_mod
+        self.accepted: list[dict] = []
+        self.idx = 0
+        self.status = ""
+        self.max_extra = target_seconds * 0.5
+        self.auto_play_enabled = bool(auto_play and player and media_path)
+        self.auto_play_idx: int | None = None
+        self.cursor = 0
+        self.list_top = 0
+        self.viewport_rows = 1
+        self.play_marker: int | None = None
+        self.active_candidate = -1
+        self.play_proc = None
+        self.play_label = None
+
+    def current(self) -> dict | None:
+        if self.idx >= len(self.selected):
+            return None
+        return self.selected[self.idx]
+
+    def run(self, stdscr):
+        curses = self.curses
+        curses.curs_set(0)
+        stdscr.nodelay(False)
+        while True:
+            candidate = self.current()
+            if candidate is None:
+                self._render_done(stdscr)
+                stdscr.refresh()
+                curses.napms(300)
+                self._stop_playback()
+                return self.accepted
+            stdscr.erase()
+            self._render_candidate(stdscr, candidate)
+            stdscr.refresh()
+            self._maybe_auto_play(candidate)
+            self._poll_playback()
+            try:
+                key = stdscr.get_wch()
+            except curses.error:
+                continue
+            str_key = key.lower() if isinstance(key, str) else None
+            if (str_key in ("n", "y")) or (isinstance(key, str) and ord(key) == 19):
+                self._accept_current()
+                continue
+            if str_key == "s":
+                self._skip_current()
+                continue
+            if (str_key == "j") or key == curses.KEY_DOWN:
+                self._move_cursor(1)
+                continue
+            if (str_key == "k") or key == curses.KEY_UP:
+                self._move_cursor(-1)
+                continue
+            if key == curses.KEY_NPAGE:
+                self._move_cursor(self.viewport_rows)
+                continue
+            if key == curses.KEY_PPAGE:
+                self._move_cursor(-self.viewport_rows)
+                continue
+            if str_key == " ":
+                self._play_chunk(candidate, self.cursor)
+                continue
+            if str_key == "t":
+                if not trim_window_tail(candidate, self.chunks):
+                    self.status = "Cannot trim further"
+                else:
+                    self.status = "Trimmed tail"
+                continue
+            if str_key == "b":
+                if not extend_window_back(candidate, self.chunks):
+                    self.status = "No previous chunk"
+                else:
+                    self.status = "Extended backward"
+                continue
+            if str_key == "e":
+                if not extend_window_forward(candidate, self.chunks):
+                    self.status = "No next chunk"
+                else:
+                    self.status = "Extended forward"
+                continue
+            if str_key == "p":
+                self._play_segment(candidate, candidate["start"], candidate["end"], label="clip")
+                continue
+            if str_key == "h":
+                idx = int(candidate.get("chunk_start", 0))
+                self._play_chunk(candidate, idx, label="head")
+                continue
+            if str_key == "a":
+                idx = int(candidate.get("chunk_end", 0))
+                self._play_chunk(candidate, idx, label="tail")
+                continue
+            if str_key == "c":
+                self._select_only_current(candidate)
+                continue
+            if (
+                str_key in {"x", "*", "\n"}
+                or key in {curses.KEY_ENTER, curses.KEY_BTAB, "\t"}
+            ):
+                self._toggle_chunk(candidate)
+                continue
+            self.status = "Unknown key"
+
+    def _accept_current(self) -> None:
+        cand = self.current()
+        if cand is None:
+            return
+        self.accepted.append(cand)
+        self.idx += 1
+        self.auto_play_idx = None
+        self.status = "Accepted"
+        self._stop_playback()
+
+    def _skip_current(self) -> None:
+        self.idx += 1
+        self.auto_play_idx = None
+        self.status = "Skipped"
+        self._stop_playback()
+
+    def _play_segment(self, candidate, start, end, label: str, marker: int | None = None) -> None:
+        self._start_playback(start, end, label, marker)
+
+    def _maybe_auto_play(self, candidate) -> None:
+        if not self.auto_play_enabled:
+            return
+        if self.auto_play_idx == self.idx:
+            return
+        self.auto_play_idx = self.idx
+        start_idx = int(candidate.get("chunk_start", 0))
+        self.status = "Auto-playing clip"
+        self._start_playback(candidate["start"], candidate["end"], "clip", marker=start_idx)
+
+    def _render_candidate(self, stdscr, candidate) -> None:
+        curses = self.curses
+        height, width = stdscr.getmaxyx()
+        if self.active_candidate != self.idx:
+            self._focus_candidate(candidate)
+        total_chunks = len(self.chunks)
+        height = max(6, height)
+        width = max(40, width)
+        y = 0
+        score = candidate.get("score")
+        score_txt = f" score={score:.1f}" if isinstance(score, (int, float)) else ""
+        header = f"Candidate {self.idx + 1}/{len(self.selected)}{score_txt} Accepted={len(self.accepted)}"
+        y = self._add_line(stdscr, y, header, width, curses.A_BOLD)
+        start = float(candidate["start"])
+        end = float(candidate["end"])
+        duration = end - start
+        warn = ""
+        if duration > self.target_seconds + self.max_extra:
+            warn = f" OVER by {duration - self.target_seconds:.1f}s"
+        info = (
+            f"Range {format_ts(start)} -> {format_ts(end)}  len={duration:.1f}s"
+            f" (target {self.target_seconds:.1f}s){warn}"
+        )
+        y = self._add_line(stdscr, y, info, width)
+        selected = _get_selected_indices(candidate, self.chunks)
+        selected_set = set(selected)
+        if selected:
+            if len(selected) <= 8:
+                indices_repr = ", ".join(str(i) for i in selected)
+            else:
+                indices_repr = ", ".join(str(i) for i in selected[:3]) + " … " + ", ".join(
+                    str(i) for i in selected[-3:]
+                )
+            chunk_info = (
+                f"Lines selected: {len(selected)} ({indices_repr}) / total {total_chunks}"
+            )
+        else:
+            chunk_info = "No chunks"
+        y = self._add_line(stdscr, y, chunk_info, width)
+        y = self._add_line(stdscr, y, "", width)
+        list_height = max(1, height - y - 4)
+        self.viewport_rows = list_height
+        if total_chunks:
+            self.cursor = max(0, min(self.cursor, total_chunks - 1))
+        else:
+            self.cursor = 0
+        self._ensure_cursor_visible()
+        max_top = max(0, total_chunks - list_height)
+        self.list_top = max(0, min(self.list_top, max_top))
+        base_width = max(10, width - 30)
+        char_limit = max(0, self.context_chars)
+        text_width = min(base_width, char_limit) if char_limit else base_width
+        for row in range(list_height):
+            idx = self.list_top + row
+            if idx >= total_chunks:
+                y = self._add_line(stdscr, y, "", width)
+                continue
+            chunk = self.chunks[idx]
+            cursor_flag = ">" if idx == self.cursor else " "
+            sel_flag = "*" if idx in selected_set else " "
+            play_flag = "->" if idx == self.play_marker else "  "
+            prefix = f"{cursor_flag}{sel_flag}{play_flag}"
+            ts = f"{format_ts(chunk.get('start', 0))}-{format_ts(chunk.get('end', 0))}"
+            text = (chunk.get("text") or "").strip().replace("\n", " ")
+            if len(text) > text_width:
+                text = text[: max(0, text_width - 3)] + "..."
+            line = f"{prefix} {ts} {text}"
+            attr = 0
+            if idx == self.cursor:
+                attr |= curses.A_REVERSE
+            elif idx in selected_set:
+                attr |= curses.A_BOLD
+            y = self._add_line(stdscr, y, line, width, attr)
+        controls = (
+            "Controls: Tab/n=accept s=skip b=extend-back e=extend-fwd t=trim-tail "
+            "j/k=scroll PgUp/PgDn=page space=play/pause line enter/*/x=toggle line c=only-this-line p=clip h=head a=tail q=quit"
+        )
+        self._add_line(stdscr, height - 3, controls, width)
+        player_info = "Audio: "
+        if self.player and self.media_path:
+            player_info += f"{self.player} (auto={'on' if self.auto_play_enabled else 'off'})"
+        else:
+            player_info += "unavailable"
+        self._add_line(stdscr, height - 2, player_info, width)
+        status = self.status or ""
+        cursor_hint = f"cursor={self.cursor}" if total_chunks else ""
+        status_line = f"Status: {status} {cursor_hint}".strip()
+        self._add_line(stdscr, height - 1, status_line, width)
+
+    def _render_done(self, stdscr) -> None:
+        stdscr.erase()
+        msg = f"Done. Accepted {len(self.accepted)} clip(s)."
+        self._add_line(stdscr, 0, msg, stdscr.getmaxyx()[1])
+
+    def _add_line(self, stdscr, y: int, text: str, width: int, attr: int = 0) -> int:
+        if y >= stdscr.getmaxyx()[0]:
+            return y
+        text = text[: width - 1] if width > 1 else text
+        try:
+            stdscr.addnstr(y, 0, text, width - 1 if width > 1 else 0, attr)
+        except Exception:
+            pass
+        return y + 1
+
+    def _move_cursor(self, delta: int) -> None:
+        if not self.chunks:
+            return
+        self.cursor = max(0, min(len(self.chunks) - 1, self.cursor + delta))
+        self._ensure_cursor_visible()
+
+    def _ensure_cursor_visible(self) -> None:
+        rows = max(1, self.viewport_rows)
+        if self.cursor < self.list_top:
+            self.list_top = self.cursor
+        elif self.cursor >= self.list_top + rows:
+            self.list_top = self.cursor - rows + 1
+        max_top = max(0, len(self.chunks) - rows)
+        self.list_top = max(0, min(self.list_top, max_top))
+
+    def _play_chunk(self, candidate: dict, idx: int, label: str | None = None) -> None:
+        if not self.player or not self.media_path or not self.chunks:
+            self.status = "No audio player available"
+            return
+        idx = max(0, min(idx, len(self.chunks) - 1))
+        chunk = self.chunks[idx]
+        name = label or f"line {idx}"
+        if self.play_proc and self.play_marker == idx:
+            self._stop_playback()
+            self.status = "Paused line"
+            return
+        self._start_playback(chunk.get("start", 0), chunk.get("end", 0), name, marker=idx)
+
+    def _focus_candidate(self, candidate: dict) -> None:
+        total = len(self.chunks)
+        if total == 0:
+            self.cursor = 0
+            self.list_top = 0
+            self.active_candidate = self.idx
+            self.play_marker = None
+            return
+        start_idx = int(candidate.get("chunk_start", 0))
+        start_idx = max(0, min(start_idx, total - 1))
+        self.cursor = start_idx
+        self.list_top = start_idx
+        self.play_marker = None
+        self.active_candidate = self.idx
+
+    def _start_playback(self, start, end, label: str, marker: int | None) -> None:
+        if not self.player or not self.media_path:
+            self.status = "No audio player available"
+            return
+        self._stop_playback()
+        proc = play_audio(
+            self.player,
+            self.media_path,
+            float(start),
+            float(end),
+            block=False,
+        )
+        if proc is None:
+            self.status = "Failed to start player"
+            return
+        self.play_proc = proc
+        self.play_marker = marker
+        self.play_label = label
+        self.status = f"Playing {label}"
+
+    def _stop_playback(self) -> None:
+        if self.play_proc and self.play_proc.poll() is None:
+            self.play_proc.terminate()
+            try:
+                self.play_proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        self.play_proc = None
+        self.play_marker = None
+        self.play_label = None
+
+    def _poll_playback(self) -> None:
+        if self.play_proc and self.play_proc.poll() is not None:
+            self.play_proc = None
+            self.play_marker = None
+
+    def _toggle_chunk(self, candidate: dict) -> None:
+        if not self.chunks:
+            return
+        idx = self.cursor
+        selected = _get_selected_indices(candidate, self.chunks)
+        if idx in selected:
+            if len(selected) == 1:
+                self.status = "Clip must keep at least one line"
+                return
+            selected = [i for i in selected if i != idx]
+            candidate["selected_chunks"] = selected
+            self.status = "Removed line"
+        else:
+            selected.append(idx)
+            selected = sorted(set(selected))
+            candidate["selected_chunks"] = selected
+            self.status = "Added line"
+        _rebuild_window_from_chunks(candidate, self.chunks)
+        self.play_marker = None
+        self.active_candidate = self.idx
+
+    def _select_only_current(self, candidate: dict) -> None:
+        if not self.chunks:
+            return
+        idx = self.cursor
+        candidate["selected_chunks"] = [idx]
+        _rebuild_window_from_chunks(candidate, self.chunks)
+        self.play_marker = None
+        self._start_playback(
+            candidate["start"],
+            candidate["end"],
+            label=f"line {idx}",
+            marker=idx,
+        )
+        self.active_candidate = self.idx
+        self.status = "Selected only this line"
 
 
 def main() -> int:
@@ -557,6 +1110,12 @@ def main() -> int:
     parser.add_argument("--qa-context-chars", type=int, default=100)
     parser.add_argument("--qa-media", default=None, help="Media path for QA audio playback")
     parser.add_argument("--qa-auto-play", action="store_true", help="Auto-play each candidate during QA")
+    parser.add_argument(
+        "--qa-ui",
+        choices=["auto", "cli", "tui"],
+        default="auto",
+        help="UI mode for interactive QA",
+    )
     parser.add_argument("--use-embeddings", action="store_true", help="Cluster candidates with embeddings")
     parser.add_argument("--embed-model", default="intfloat/multilingual-e5-small")
     parser.add_argument("--cluster-k", type=int, default=None)
@@ -619,6 +1178,7 @@ def main() -> int:
             args.qa_context_chars,
             args.qa_media,
             args.qa_auto_play,
+            args.qa_ui,
         )
 
     out = {

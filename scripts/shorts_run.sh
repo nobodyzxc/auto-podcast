@@ -47,6 +47,7 @@ interactive_qa=""
 qa_context=""
 qa_media=""
 qa_auto_play=""
+qa_ui=""
 use_embeddings=""
 copy_mode=""
 burn_subs=""
@@ -77,6 +78,8 @@ while [[ $# -gt 0 ]]; do
       qa_media="--qa-media $2"; shift 2 ;;
     --qa-auto-play)
       qa_auto_play="--qa-auto-play"; shift 1 ;;
+    --qa-ui)
+      qa_ui="--qa-ui $2"; shift 2 ;;
     --top-n)
       top_n="$2"; shift 2 ;;
     --use-embeddings)
@@ -114,7 +117,7 @@ python3 scripts/shorts_pipeline.py "$transcript" \
   --short-seconds "$short_seconds" \
   --gap-seconds "$gap_seconds" \
   --top-n "$top_n" \
-  $ensure_complete $interactive_qa $qa_context $qa_media $qa_auto_play $use_embeddings $embed_model $cluster_k $no_cache
+  $ensure_complete $interactive_qa $qa_context $qa_media $qa_auto_play $qa_ui $use_embeddings $embed_model $cluster_k $no_cache
 
 python3 scripts/render_shorts.py "$candidates_json" "$media" \
   --out-dir "$out_dir" \
