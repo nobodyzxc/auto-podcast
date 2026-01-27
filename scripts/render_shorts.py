@@ -3,8 +3,8 @@ import argparse
 import json
 import re
 import subprocess
+import tempfile
 from pathlib import Path
-from datetime import timedelta
 
 
 def slugify(text: str) -> str:
@@ -26,24 +26,41 @@ def format_srt_ts(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def build_srt(segments, clip_start: float, clip_end: float) -> str:
+def build_srt(segments, ranges) -> str:
     lines = []
     idx = 1
-    for seg in segments:
-        start = float(seg.get("start", 0))
-        end = float(seg.get("end", start))
-        if end <= clip_start or start >= clip_end:
+    offset = 0.0
+    seg_idx = 0
+    n = len(segments)
+    for r in ranges:
+        r_start = float(r.get("start", 0.0))
+        r_end = float(r.get("end", r_start))
+        if r_end <= r_start:
             continue
-        rel_start = max(0.0, start - clip_start)
-        rel_end = min(clip_end - clip_start, end - clip_start)
-        text = (seg.get("text") or "").strip()
-        if not text:
-            continue
-        lines.append(str(idx))
-        lines.append(f"{format_srt_ts(rel_start)} --> {format_srt_ts(rel_end)}")
-        lines.append(text)
-        lines.append("")
-        idx += 1
+        while seg_idx < n and float(segments[seg_idx].get("end", 0.0)) <= r_start:
+            seg_idx += 1
+        j = seg_idx
+        while j < n:
+            seg = segments[j]
+            start = float(seg.get("start", 0.0))
+            end = float(seg.get("end", start))
+            if start >= r_end:
+                break
+            if end <= r_start:
+                j += 1
+                continue
+            rel_start = max(0.0, start - r_start) + offset
+            rel_end = max(rel_start, min(r_end - r_start, end - r_start) + offset)
+            text = (seg.get("text") or "").strip()
+            if text and rel_end > rel_start:
+                lines.append(str(idx))
+                lines.append(f"{format_srt_ts(rel_start)} --> {format_srt_ts(rel_end)}")
+                lines.append(text)
+                lines.append("")
+                idx += 1
+            j += 1
+        offset += max(0.0, r_end - r_start)
+        seg_idx = j
     return "\n".join(lines)
 
 
@@ -108,6 +125,171 @@ def run_ffmpeg(
     subprocess.check_call(cmd)
 
 
+def _run_concat_filter(
+    media_path: Path,
+    out_path: Path,
+    ranges: list[dict],
+    include_video: bool,
+    crf: int,
+    preset: str,
+    subs_path: Path | None,
+):
+    if not ranges:
+        raise RuntimeError("No ranges to render")
+    filter_parts: list[str] = []
+    for idx, r in enumerate(ranges):
+        start = max(0.0, float(r.get("start", 0.0)))
+        end = max(start, float(r.get("end", start)))
+        filter_parts.append(
+            f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS[a{idx}]"
+        )
+        if include_video:
+            filter_parts.append(
+                f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS[v{idx}]"
+            )
+    if include_video:
+        v_inputs = "".join(f"[v{idx}]" for idx in range(len(ranges)))
+        a_inputs = "".join(f"[a{idx}]" for idx in range(len(ranges)))
+        filter_parts.append(f"{v_inputs}{a_inputs}concat=n={len(ranges)}:v=1:a=1[vcat][acat]")
+        video_label = "[vcat]"
+    else:
+        a_inputs = "".join(f"[a{idx}]" for idx in range(len(ranges)))
+        filter_parts.append(f"{a_inputs}concat=n={len(ranges)}:v=0:a=1[acat]")
+        video_label = None
+    if include_video and subs_path:
+        filter_parts.append(f"{video_label}subtitles={subs_path}[vout]")
+        video_label = "[vout]"
+    filter_complex = "; ".join(filter_parts)
+    cmd = ["ffmpeg", "-y", "-i", str(media_path), "-filter_complex", filter_complex]
+    if include_video:
+        cmd += [
+            "-map",
+            video_label,
+            "-map",
+            "[acat]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            str(crf),
+            "-preset",
+            preset,
+            "-c:a",
+            "aac",
+        ]
+    else:
+        cmd += ["-map", "[acat]", "-c:a", "aac"]
+    cmd.append(str(out_path))
+    subprocess.check_call(cmd)
+
+
+def _attach_black_video(
+    audio_path: Path,
+    out_path: Path,
+    duration: float,
+    subs_path: Path | None,
+    black_size: str,
+    black_fps: int,
+    crf: int,
+    preset: str,
+):
+    duration = max(0.0, duration)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c=black:s={black_size}:r={black_fps}:d={duration:.3f}",
+        "-i",
+        str(audio_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "libx264",
+        "-crf",
+        str(crf),
+        "-preset",
+        preset,
+        "-c:a",
+        "aac",
+    ]
+    if subs_path:
+        cmd += ["-vf", f"subtitles={subs_path}"]
+    cmd.append(str(out_path))
+    subprocess.check_call(cmd)
+
+
+def _clean_ranges(ranges):
+    cleaned: list[dict] = []
+    for r in ranges or []:
+        start = float(r.get("start", 0.0))
+        end = float(r.get("end", start))
+        if end - start <= 0.0:
+            continue
+        cleaned.append({"start": start, "end": end})
+    return cleaned
+
+
+def _render_multi_range(
+    media_path: Path,
+    out_path: Path,
+    ranges: list[dict],
+    source_has_video: bool,
+    crf: int,
+    preset: str,
+    subs_path: Path | None,
+    audio_black: bool,
+    black_size: str,
+    black_fps: int,
+):
+    ranges = _clean_ranges(ranges)
+    if not ranges:
+        raise RuntimeError("No valid ranges for concat render")
+    total_duration = sum(max(0.0, r["end"] - r["start"]) for r in ranges)
+    if source_has_video:
+        _run_concat_filter(
+            media_path,
+            out_path,
+            ranges,
+            include_video=True,
+            crf=crf,
+            preset=preset,
+            subs_path=subs_path,
+        )
+        return
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_audio = Path(tmpdir) / "audio.m4a"
+        _run_concat_filter(
+            media_path,
+            tmp_audio,
+            ranges,
+            include_video=False,
+            crf=crf,
+            preset=preset,
+            subs_path=None,
+        )
+        if audio_black:
+            _attach_black_video(
+                tmp_audio,
+                out_path,
+                total_duration,
+                subs_path,
+                black_size,
+                black_fps,
+                crf,
+                preset,
+            )
+        else:
+            import shutil
+
+            try:
+                tmp_audio.replace(out_path)
+            except OSError:
+                shutil.copy2(tmp_audio, out_path)
+
+
 def detect_has_video(media_path: Path) -> bool:
     try:
         out = subprocess.check_output(
@@ -161,11 +343,10 @@ def main() -> int:
     if args.top_n:
         candidates = candidates[: args.top_n]
 
-    has_video = detect_has_video(media_path)
-    audio_black = args.audio_black_video and not has_video
-    if audio_black:
-        has_video = True
-    suffix = ".mp4" if has_video else ".m4a"
+    source_has_video = detect_has_video(media_path)
+    audio_black = args.audio_black_video and not source_has_video
+    has_video_output = source_has_video or audio_black
+    suffix = ".mp4" if has_video_output else ".m4a"
     transcript_segments = None
     if args.burn_subs or args.write_subs:
         if not args.transcript:
@@ -174,29 +355,56 @@ def main() -> int:
         transcript_segments = transcript_data.get("segments") or []
 
     for idx, cand in enumerate(candidates, 1):
-        start = float(cand["start"])
-        end = float(cand["end"])
+        ranges = cand.get("selected_ranges") or []
+        if not ranges:
+            ranges = [{"start": float(cand.get("start", 0.0)), "end": float(cand.get("end", 0.0))}]
+        ranges = _clean_ranges(ranges)
+        if not ranges:
+            continue
+        clip_start = ranges[0]["start"]
+        clip_end = ranges[-1]["end"]
         title = slugify(cand.get("title", "clip"))
-        out_path = out_dir / f"{idx:02d}_{title}_{start:.2f}-{end:.2f}{suffix}"
+        out_path = out_dir / f"{idx:02d}_{title}_{clip_start:.2f}-{clip_end:.2f}{suffix}"
         subs_path = None
-        if args.write_subs or (args.burn_subs and has_video):
-            subs_path = out_dir / f"{idx:02d}_{title}_{start:.2f}-{end:.2f}.srt"
-            srt = build_srt(transcript_segments, start, end)
+        if args.write_subs or (args.burn_subs and has_video_output):
+            subs_path = out_dir / f"{idx:02d}_{title}_{clip_start:.2f}-{clip_end:.2f}.srt"
+            srt = build_srt(transcript_segments, ranges)
             subs_path.write_text(srt, encoding="utf-8")
-        run_ffmpeg(
-            media_path,
-            out_path,
-            start,
-            end,
-            not args.copy,
-            args.crf,
-            args.preset,
-            has_video,
-            subs_path,
-            audio_black,
-            args.black_size,
-            args.black_fps,
-        )
+        if len(ranges) == 1:
+            start = ranges[0]["start"]
+            end = ranges[0]["end"]
+            run_ffmpeg(
+                media_path,
+                out_path,
+                start,
+                end,
+                not args.copy,
+                args.crf,
+                args.preset,
+                has_video_output,
+                subs_path,
+                audio_black,
+                args.black_size,
+                args.black_fps,
+            )
+        else:
+            if args.copy:
+                print(
+                    f"Clip {idx:02d} uses jump cuts; --copy is ignored to ensure accurate concat.",
+                    flush=True,
+                )
+            _render_multi_range(
+                media_path,
+                out_path,
+                ranges,
+                source_has_video,
+                args.crf,
+                args.preset,
+                subs_path if source_has_video else None,
+                audio_black,
+                args.black_size,
+                args.black_fps,
+            )
         print(f"Wrote: {out_path}")
     return 0
 

@@ -16,6 +16,12 @@ def main() -> int:
     parser.add_argument("--qa-context-chars", type=int, default=100)
     parser.add_argument("--qa-media", default=None, help="Media path for QA audio playback")
     parser.add_argument("--qa-auto-play", action="store_true", help="Auto-play each candidate during QA")
+    parser.add_argument(
+        "--qa-ui",
+        choices=["auto", "cli", "tui"],
+        default="auto",
+        help="UI mode for the QA session",
+    )
     args = parser.parse_args()
 
     candidates_path = Path(args.candidates_json)
@@ -34,6 +40,7 @@ def main() -> int:
         args.qa_context_chars,
         args.qa_media,
         args.qa_auto_play,
+        args.qa_ui,
     )
 
     out = {"source": str(candidates_path), "candidates": updated}

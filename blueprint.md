@@ -8,7 +8,9 @@
 - Rendering: `scripts/render_shorts.py`
   - Audio-only -> black video
   - Subtitle burn-in or SRT export
+  - Jump-cut concat from `selected_ranges`
 - One-step runner: `scripts/shorts_run.sh`
+- Interactive QA: CLI prompt + curses TUI (`--interactive-qa`, `--qa-ui`)
 - Edit list export: `scripts/export_editlist.py` (EDL/FCPXML/CSV)
 
 ## Near-Term TODO
@@ -16,7 +18,7 @@
   - Requires word-level timestamps to reliably remove stutters/fillers/profanity
   - Optional VAD-based pause trimming
 - Sentence segmentation improvements for zh/en mixed speech
-- TUI-based interactive QA (audio playback + boundary adjustments)
+- QA TUI polish (better scrolling/context, mouse?)
 - Topic titles (human-like summaries)
 - CapCut/Premiere/FCP import formats validation matrix
 
