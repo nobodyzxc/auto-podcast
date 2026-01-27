@@ -18,6 +18,19 @@ def format_ts(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
 
 
+def format_srt_ts(seconds: float) -> str:
+    if seconds < 0:
+        seconds = 0
+    ms = int(round(seconds * 1000))
+    s = ms // 1000
+    ms = ms % 1000
+    m = s // 60
+    s = s % 60
+    h = m // 60
+    m = m % 60
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
 def write_txt(segments, out_path: Path) -> None:
     with out_path.open("w", encoding="utf-8") as f:
         for seg in segments:
@@ -25,6 +38,23 @@ def write_txt(segments, out_path: Path) -> None:
             end = format_ts(seg.get("end", 0))
             text = (seg.get("text") or "").strip()
             f.write(f"[{start} -> {end}] {text}\n")
+
+
+def write_srt(segments, out_path: Path) -> None:
+    lines = []
+    idx = 1
+    for seg in segments:
+        start = format_srt_ts(seg.get("start", 0))
+        end = format_srt_ts(seg.get("end", 0))
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        lines.append(str(idx))
+        lines.append(f"{start} --> {end}")
+        lines.append(text)
+        lines.append("")
+        idx += 1
+    out_path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def main() -> int:
@@ -51,6 +81,7 @@ def main() -> int:
         default="transcripts",
         help="Directory for outputs (default: transcripts)",
     )
+    parser.add_argument("--srt", action="store_true", help="Also write SRT subtitle file")
     args = parser.parse_args()
 
     try:
@@ -96,13 +127,18 @@ def main() -> int:
 
     json_path = out_dir / f"{stem}.json"
     txt_path = out_dir / f"{stem}.txt"
+    srt_path = out_dir / f"{stem}.srt"
 
     with json_path.open("w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
     write_txt(result.get("segments", []), txt_path)
+    if args.srt:
+        write_srt(result.get("segments", []), srt_path)
 
     print(f"Wrote: {json_path}")
     print(f"Wrote: {txt_path}")
+    if args.srt:
+        print(f"Wrote: {srt_path}")
     return 0
 
 

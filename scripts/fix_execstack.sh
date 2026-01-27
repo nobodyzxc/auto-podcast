@@ -9,13 +9,13 @@ if [[ ! -f "$target" ]]; then
 fi
 
 if command -v execstack >/dev/null 2>&1; then
-  execstack -c "$target"
-  exit 0
+  if execstack -c "$target"; then
+    exit 0
+  fi
 fi
 
 if command -v patchelf >/dev/null 2>&1; then
-  if patchelf --help 2>&1 | rg -q "gnu-stack"; then
-    patchelf --set-gnu-stack noexec "$target"
+  if patchelf --set-gnu-stack noexec "$target" 2>/dev/null; then
     exit 0
   fi
 fi

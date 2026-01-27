@@ -23,7 +23,13 @@ bash env-setup-cpu.sh
 Optional: install Python deps for embeddings/extra tools:
 
 ```
-pip install -r requirements.txt
+pip install -r requirements-whisper.txt
+```
+
+Optional: install diarization deps:
+
+```
+pip install -r requirements-diarize.txt
 ```
 
 2) Transcribe demo audio to JSON (smaller model for faster start):
@@ -53,6 +59,25 @@ python3 scripts/render_shorts.py transcripts/demo-input_shorts.json audio/demo-i
   --transcript transcripts/demo-input.json \
   --audio-black-video \
   --black-size 1280x720
+```
+
+Optional: speaker diarization (requires Hugging Face token):
+
+```
+export HUGGINGFACE_TOKEN=your_token_here
+python3 scripts/diarize.py audio/demo-input.m4a --out-dir diarization --rttm --json --srt --csv
+```
+
+Tag transcript segments with speaker labels (and SRT with speaker prefix):
+
+```
+python3 scripts/diarize.py audio/demo-input.m4a --out-dir diarization --transcript transcripts/demo-input.json
+```
+
+Annotate an existing SRT with speaker turns:
+
+```
+python3 scripts/annotate_srt.py transcripts/1subs.srt diarization/1_turns.csv --output transcripts/1subs_speakers.srt
 ```
 
 ## Goal
